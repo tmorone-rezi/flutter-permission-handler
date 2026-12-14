@@ -149,6 +149,80 @@ ios/Flutter/permission_handler.selected
 ios/Flutter/permission_handler.resolved.json
 ```
 
+### Explicit permission policy (experimental)
+
+> **Experimental.** This is an opt-in experiment, not a production-ready or all-build-path
+> solution. Read [Known limitations](#known-limitations) before relying on it. Swift Package
+> Manager only; CocoaPods behavior is unchanged and `permission_handler.yaml` is still ignored
+> there.
+
+Inferring a permission from an `Info.plist` key is not always what a flavor needs. A flavor can
+instead state the outcome directly with an optional `permissions` mapping in
+`permission_handler.yaml`. Keys are exact `PERMISSION_*` macro names and values are YAML booleans:
+
+```yaml
+flavors:
+  prod:
+    info-plist: ios/Runner/Info-prod.plist
+    configurations:
+      - Debug-prod
+      - Profile-prod
+      - Release-prod
+    permissions:
+      PERMISSION_CRITICAL_ALERTS: true
+      PERMISSION_CONTACTS: false
+```
+
+When the app root is correctly discovered and the manifest is freshly evaluated (see
+[Known limitations](#known-limitations)), the `prod` flavor compiles the critical alerts code and
+does not compile the contacts code, even if `Info-prod.plist` contains
+`NSContactsUsageDescription`.
+
+The policy only controls which plugin code is compiled. It does not satisfy Apple's requirements
+for the permission itself:
+
+- Enabling `PERMISSION_CRITICAL_ALERTS` does not grant the capability. Your app still needs the
+  Critical Alerts entitlement (`com.apple.developer.usernotifications.critical-alerts`) approved by
+  Apple.
+- Enabling a permission that has a usage description key, such as `PERMISSION_CAMERA`, still
+  requires the matching `NS*UsageDescription` entry in the app's `Info.plist`.
+
+#### How it is resolved
+
+`select` validates `permissions` and writes it into the generated
+`ios/Flutter/permission_handler.resolved.json`. It rejects a `permissions` value that is not a
+mapping, a name that is not a supported `PERMISSION_*` macro (names are exact and case-sensitive),
+and a value that is not a YAML boolean (the string `"false"` is an error, not `false`).
+
+For each macro, the manifest uses the first of these that applies:
+
+1. An explicit `PERMISSION_*` environment variable (see below).
+2. The selected flavor's `permissions` entry.
+3. The matching `Info.plist` key, or the built-in default.
+
+A permission not named under `permissions` behaves exactly as before. `select` omits an empty
+`permissions` mapping from the generated JSON, so only a non-empty set of overrides counts. When
+at least one flavor has a non-empty set and no flavor is selected, the manifest fails with an
+error regardless of `strict`, rather than guessing.
+
+#### Known limitations
+
+- **`PERMISSION_HANDLER_INFO_PLIST` bypasses the policy.** Setting it replaces config discovery
+  entirely, so no flavor is selected and no `permissions` mapping is applied. The
+  [Xcode.app workaround](#builds-started-from-xcodeapp) below uses this variable, so it does not
+  combine with the policy.
+- **Discovery of the app root for builds started from Xcode.app is not proven** to work with the
+  policy.
+- **A fresh manifest evaluation is not guaranteed.** Selecting a flavor, or changing an environment
+  variable, does not prove that Xcode evaluated the latest manifest. A stale cached evaluation can
+  still supply the previous macros.
+- **The build phase cannot verify compiled macros.** `verify_flavor_selection.sh` checks that the
+  selected flavor matches the build configuration. It does not inspect which `PERMISSION_*` macros
+  were compiled.
+- **The command line dump is not evidence about Xcode or devices.** The `swift package dump-package`
+  check and the resolved JSON show what the command line resolved. They do not show what an Xcode
+  GUI build compiled, or how the app behaves on a device. Test on a device.
+
 ### Environment variables
 
 Xcode.app does not inherit your shell's environment, so set these with `launchctl setenv` rather

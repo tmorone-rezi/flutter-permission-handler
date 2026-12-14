@@ -2,6 +2,7 @@
 
 import PackageDescription
 import Foundation
+import CoreFoundation
 
 // ---------------------------------------------------------------------------
 // Permission configuration
@@ -9,10 +10,9 @@ import Foundation
 // Permissions are resolved in priority order:
 //   1. Environment variable (e.g. `launchctl setenv PERMISSION_CAMERA 1`
 //      or `launchctl setenv PERMISSION_NOTIFICATIONS 0` to explicitly disable)
-//   2. Matching key present in the app's Info.plist
-//   3. Default: enabled for permissions with no required plist key
-//              (PERMISSION_NOTIFICATIONS, PERMISSION_CRITICAL_ALERTS),
-//              disabled for all others.
+//   2. Explicit permission in the selected flavor's configuration
+//   3. Matching key present in the app's Info.plist
+//   4. Default: enabled for notifications, disabled for all others.
 //
 // Additional environment variables:
 //   PERMISSION_HANDLER_INFO_PLIST  ':'-separated Info.plist paths. When set,
@@ -339,8 +339,21 @@ func discoverInfoPlists(appRoot: URL) -> [URL] {
 struct FlavorConfig {
     let strict: Bool
     let infoPlists: [String: String]  // flavor -> path, relative to the app root
+    let permissions: [String: [String: Bool]]
     let url: URL                      // the user-facing permission_handler.yaml
 }
+
+var selectedPermissions: [String: Bool] = [:]
+
+let supportedPermissionNames: Set<String> = [
+    "PERMISSION_EVENTS", "PERMISSION_EVENTS_FULL_ACCESS", "PERMISSION_REMINDERS",
+    "PERMISSION_CONTACTS", "PERMISSION_CAMERA", "PERMISSION_MICROPHONE",
+    "PERMISSION_SPEECH_RECOGNIZER", "PERMISSION_PHOTOS", "PERMISSION_PHOTOS_ADD_ONLY",
+    "PERMISSION_LOCATION", "PERMISSION_LOCATION_WHENINUSE", "PERMISSION_LOCATION_ALWAYS",
+    "PERMISSION_NOTIFICATIONS", "PERMISSION_MEDIA_LIBRARY", "PERMISSION_SENSORS",
+    "PERMISSION_BLUETOOTH", "PERMISSION_APP_TRACKING_TRANSPARENCY",
+    "PERMISSION_CRITICAL_ALERTS", "PERMISSION_ASSISTANT",
+]
 
 /// The user-facing config file and the directory its relative paths resolve
 /// against, when this app has one.
@@ -424,9 +437,25 @@ func loadFlavorConfig(yaml: URL, configRoot: URL) -> FlavorConfig? {
     }
 
     var infoPlists: [String: String] = [:]
+    var permissions: [String: [String: Bool]] = [:]
     for (flavor, raw) in flavors {
         guard let entry = raw as? [String: Any],
               let plist = entry["infoPlist"] as? String, !plist.isEmpty else { continue }
+        if let rawPermissions = entry["permissions"] {
+            guard let rawOverrides = rawPermissions as? [String: Any],
+                  rawOverrides.allSatisfy({ name, value in
+                      supportedPermissionNames.contains(name)
+                          && CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
+                  }),
+                  let overrides = rawPermissions as? [String: Bool] else {
+                diagnostic("error", """
+                    Flavor "\(flavor)" in \(resolved.path) has invalid permission overrides. \
+                    Run `dart run permission_handler_apple:select \(flavor)` to regenerate it.
+                    """)
+                exit(EXIT_FAILURE)
+            }
+            permissions[flavor] = overrides
+        }
         infoPlists[flavor] = plist
     }
 
@@ -441,6 +470,7 @@ func loadFlavorConfig(yaml: URL, configRoot: URL) -> FlavorConfig? {
     return FlavorConfig(
         strict: root["strict"] as? Bool ?? true,
         infoPlists: infoPlists,
+        permissions: permissions,
         url: yaml
     )
 }
@@ -484,6 +514,14 @@ func findInfoPlist() -> [String: Any] {
         }
 
         guard let flavor = resolveFlavor(appRoot: configRoot) else {
+            if !config.permissions.isEmpty {
+                diagnostic("error", """
+                    \(config.url.lastPathComponent) declares permission overrides, but no \
+                    flavor is selected. Run `dart run permission_handler_apple:select <flavor>` \
+                    before building, or set PERMISSION_HANDLER_FLAVOR.
+                    """)
+                exit(EXIT_FAILURE)
+            }
             guard !config.strict else {
                 diagnostic("error", """
                     \(config.url.lastPathComponent) declares the flavors [\(known(config))] with \
@@ -508,6 +546,7 @@ func findInfoPlist() -> [String: Any] {
                 Flavor "\(flavor)" is not declared in \(config.url.lastPathComponent) \
                 (known flavors: \(known(config))). Every iOS permission has been compiled out.
                 """)
+            if !config.permissions.isEmpty { exit(EXIT_FAILURE) }
             return [:]
         }
 
@@ -522,9 +561,15 @@ func findInfoPlist() -> [String: Any] {
                 path in \(config.url.lastPathComponent) and re-run \
                 `dart run permission_handler_apple:select \(flavor)`.
                 """)
+            if !config.permissions.isEmpty { exit(EXIT_FAILURE) }
             return [:]
         }
 
+        if !config.permissions.isEmpty && loadInfoPlist(at: plist) == nil {
+            diagnostic("error", "Flavor \"\(flavor)\" has an unreadable Info.plist at \(plist.path).")
+            exit(EXIT_FAILURE)
+        }
+        selectedPermissions = config.permissions[flavor] ?? [:]
         if verbose { diagnostic("note", "active flavor: \(flavor) (\(relative))") }
         // One flavor, one plist: never merge, so nothing can leak between flavors.
         return mergeInfoPlists([plist], warnOnDivergence: false)
@@ -610,7 +655,7 @@ let infoPlist = findInfoPlist()
 var resolvedMacros: [String: String] = [:]
 
 /// Return "1" if the env var is set (non-zero), "0" if explicitly set to "0",
-/// else "1" if any Info.plist key is present, else `defaultValue`.
+/// else use the selected flavor's override, an Info.plist key, or `defaultValue`.
 ///
 /// An empty value counts as unset: `launchctl setenv PERMISSION_CAMERA ""` is
 /// how a variable gets cleared, and reading that as "enabled" would be the
@@ -619,6 +664,8 @@ func enabled(_ envKey: String, plistKeys: String..., defaultValue: String = "0")
     let value: String
     if let val = env[envKey]?.trimmingCharacters(in: .whitespaces), !val.isEmpty {
         value = val == "0" ? "0" : "1"
+    } else if let override = selectedPermissions[envKey] {
+        value = override ? "1" : "0"
     } else if plistKeys.contains(where: { infoPlist[$0] != nil }) {
         value = "1"
     } else {

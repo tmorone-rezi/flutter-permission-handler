@@ -27,6 +27,33 @@ const _configName = 'permission_handler.yaml';
 const _selectionPath = 'ios/Flutter/permission_handler.selected';
 const _resolvedPath = 'ios/Flutter/permission_handler.resolved.json';
 
+/// The permission macros a flavor may override under `permissions:`.
+///
+/// Keep in sync with the `.define("PERMISSION_...")` names in
+/// ios/permission_handler_apple/Package.swift. Anything else is rejected so a
+/// typo cannot silently enable or disable the wrong permission.
+const _permissionMacros = {
+  'PERMISSION_EVENTS',
+  'PERMISSION_EVENTS_FULL_ACCESS',
+  'PERMISSION_REMINDERS',
+  'PERMISSION_CONTACTS',
+  'PERMISSION_CAMERA',
+  'PERMISSION_MICROPHONE',
+  'PERMISSION_SPEECH_RECOGNIZER',
+  'PERMISSION_PHOTOS',
+  'PERMISSION_PHOTOS_ADD_ONLY',
+  'PERMISSION_LOCATION',
+  'PERMISSION_LOCATION_WHENINUSE',
+  'PERMISSION_LOCATION_ALWAYS',
+  'PERMISSION_NOTIFICATIONS',
+  'PERMISSION_MEDIA_LIBRARY',
+  'PERMISSION_SENSORS',
+  'PERMISSION_BLUETOOTH',
+  'PERMISSION_APP_TRACKING_TRANSPARENCY',
+  'PERMISSION_CRITICAL_ALERTS',
+  'PERMISSION_ASSISTANT',
+};
+
 /// Caches that keep a previously evaluated manifest alive.
 ///
 /// Xcode does not re-evaluate a package manifest when an environment variable or
@@ -114,8 +141,16 @@ void main(List<String> args) {
 
   stdout.writeln('Selected flavor "$flavor" (${entry.infoPlist}).');
   stdout.writeln('');
-  stdout.writeln('Permissions that will be compiled in:');
   final descriptions = _usageDescriptions(plist);
+  if (entry.permissions.isEmpty) {
+    stdout.writeln('Permissions that will be compiled in:');
+  } else {
+    stdout.writeln(
+      'Usage descriptions declared in ${entry.infoPlist} '
+      '(not necessarily what is compiled in; explicit "permissions" '
+      'overrides below apply):',
+    );
+  }
   if (descriptions.isEmpty) {
     stdout.writeln(
       '  (none — ${entry.infoPlist} declares no usage descriptions)',
@@ -123,6 +158,13 @@ void main(List<String> args) {
   } else {
     for (final key in descriptions) {
       stdout.writeln('  $key');
+    }
+  }
+  if (entry.permissions.isNotEmpty) {
+    stdout.writeln('');
+    stdout.writeln('Explicit permission overrides from $_configName:');
+    for (final override in entry.permissions.entries) {
+      stdout.writeln('  ${override.key}: ${override.value}');
     }
   }
   stdout.writeln('');
@@ -135,10 +177,13 @@ void main(List<String> args) {
 }
 
 class _Flavor {
-  const _Flavor(this.infoPlist, this.configurations);
+  const _Flavor(this.infoPlist, this.configurations, this.permissions);
 
   final String infoPlist;
   final List<String> configurations;
+
+  /// Explicit PERMISSION_* macro overrides; empty when none are declared.
+  final Map<String, bool> permissions;
 }
 
 class _Config {
@@ -239,7 +284,13 @@ _Config _readConfig(File configFile) {
       claimedBy[configuration] = name;
     }
 
-    result[name] = _Flavor(value['info-plist'] as String, names);
+    // An absent key keeps plist inference; a present key, including an empty
+    // `permissions:` that YAML parses as null, is validated as a mapping.
+    final permissions = value.containsKey('permissions')
+        ? _readPermissions(configFile, name, value['permissions'])
+        : const <String, bool>{};
+
+    result[name] = _Flavor(value['info-plist'] as String, names, permissions);
   }
 
   final strict = decoded['strict'];
@@ -251,6 +302,47 @@ _Config _readConfig(File configFile) {
   }
 
   return _Config(strict as bool? ?? true, result);
+}
+
+/// Validate a flavor's optional `permissions:` mapping.
+///
+/// Keys must be exact PERMISSION_* macro names and values must be YAML
+/// booleans; strings such as "false" are rejected rather than coerced.
+Map<String, bool> _readPermissions(
+  File configFile,
+  String flavor,
+  Object? raw,
+) {
+  if (raw is! YamlMap) {
+    _fail(
+      'Flavor "$flavor" in ${configFile.path} has a "permissions" that is '
+      'not a mapping. Write it as:\n'
+      '    permissions:\n'
+      '      PERMISSION_CAMERA: true\n'
+      '      PERMISSION_LOCATION: false',
+    );
+  }
+
+  final result = <String, bool>{};
+  for (final entry in raw.entries) {
+    final key = entry.key;
+    if (key is! String || !_permissionMacros.contains(key)) {
+      _fail(
+        'Flavor "$flavor" in ${configFile.path} has an unknown permission '
+        '${jsonEncode(key.toString())}. Supported names:\n'
+        '${(_permissionMacros.toList()..sort()).map((m) => '    $m').join('\n')}',
+      );
+    }
+    final value = entry.value;
+    if (value is! bool) {
+      _fail(
+        'Permission "$key" of flavor "$flavor" in ${configFile.path} must '
+        'be true or false, not ${jsonEncode(value.toString())}.',
+      );
+    }
+    result[key] = value;
+  }
+  return result;
 }
 
 /// Write the generated JSON translation the manifest and build phase read.
@@ -272,6 +364,8 @@ void _writeResolved(Directory appRoot, _Config config) {
           entry.key: {
             'infoPlist': entry.value.infoPlist,
             'configurations': entry.value.configurations,
+            if (entry.value.permissions.isNotEmpty)
+              'permissions': entry.value.permissions,
           },
       },
     }),
